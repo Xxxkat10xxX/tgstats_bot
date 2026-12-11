@@ -1,0 +1,27 @@
+# Запуск:          docker compose up -d
+# С userbot'ом:    docker compose run --rm userbot python -m tgstats userbot-login
+#                  docker compose --profile userbot up -d
+services:
+  bot:
+    build: .
+    image: tgstats
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+
+  userbot:
+    image: tgstats
+    build: .
+    profiles: ["userbot"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+    command: ["python", "-m", "tgstats", "userbot"]
+    stdin_open: true
+    tty: true
