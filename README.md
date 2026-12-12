@@ -154,7 +154,7 @@ cp .env.example .env && nano .env      # впишите BOT_TOKEN
 docker compose up -d --build
 ```
 
-С userbot:
+С необязательным userbot:
 
 ```bash
 docker compose run --rm userbot python -m tgstats userbot-login

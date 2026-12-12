@@ -627,9 +627,10 @@ def build_router(cfg: Config, db: Database, watcher: Watcher | None = None) -> R
 
         async def send(target: int) -> None:
             if not rows:
-                await message.bot.send_message(target, f"В «{esc(title)}» пока нет сохранённых удалённых сообщений.\n"
-                                                       "ℹ️ Бот сам узнаёт об удалениях только в бизнес-чатах; "
-                                                       "для групп нужен userbot (см. README).")
+                await message.bot.send_message(target, f"В «{esc(title)}» пока нет сохранённых удалённых сообщений."
+                                               + ("" if watcher.storage_id() else
+                                                  "\nℹ️ Чтобы я находил удалённые сообщения, подключите служебный "
+                                                  "канал: добавьте меня администратором в приватный канал."))
                 return
             await message.bot.send_message(target, f"🗑 Последние удалённые в «{esc(title)}»: {len(rows)}")
             for row in reversed(rows):
