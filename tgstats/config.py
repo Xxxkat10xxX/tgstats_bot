@@ -42,6 +42,12 @@ class Config:
     media_max_mb: int = 20
     api_id: int | None = None
     api_hash: str = ""
+    storage_chat_id: int | None = None
+    history_scan: bool = True
+    history_announce: bool = True
+    forward_rate: float = 5.0
+    delete_check: bool = True
+    delete_check_days: int = 7
 
     @property
     def db_path(self) -> Path:
@@ -78,6 +84,12 @@ def load_config(env_file: str | None = None) -> Config:
         media_max_mb=int(env.get("MEDIA_MAX_MB", "20") or 20),
         api_id=_int_or_none(env.get("API_ID")),
         api_hash=env.get("API_HASH", "").strip(),
+        storage_chat_id=_int_or_none(env.get("STORAGE_CHAT_ID")),
+        history_scan=_bool(env.get("HISTORY_SCAN"), True),
+        history_announce=_bool(env.get("HISTORY_ANNOUNCE"), True),
+        forward_rate=float(env.get("FORWARD_RATE", "5") or 5),
+        delete_check=_bool(env.get("DELETE_CHECK"), True),
+        delete_check_days=int(env.get("DELETE_CHECK_DAYS", "7") or 7),
     )
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     return cfg

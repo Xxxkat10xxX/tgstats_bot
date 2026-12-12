@@ -87,6 +87,23 @@ CREATE TABLE IF NOT EXISTS member_events (
 );
 CREATE INDEX IF NOT EXISTS ix_member_events_chat ON member_events(chat_id, date);
 
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT
+);
+
+-- прогресс загрузки старой истории (бот пересылает сообщения по номерам)
+CREATE TABLE IF NOT EXISTS history_scans (
+    chat_id      INTEGER PRIMARY KEY,
+    max_id       INTEGER NOT NULL,     -- с какого номера начали (последнее сообщение при добавлении)
+    next_id      INTEGER NOT NULL,     -- следующий номер для проверки (идём вниз к 1)
+    found        INTEGER DEFAULT 0,
+    status       TEXT DEFAULT 'pending',  -- pending / done / error
+    error        TEXT,
+    started_at   INTEGER,
+    finished_at  INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS business_connections (
     connection_id TEXT PRIMARY KEY,
     user_id       INTEGER NOT NULL,
@@ -137,7 +154,17 @@ class Database:
         self._conn = self._connect()
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(messages)")}
+        if "checked_at" not in cols:
+            # когда бот последний раз убедился, что сообщение ещё не удалено
+            self._conn.execute("ALTER TABLE messages ADD COLUMN checked_at INTEGER")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_messages_alive ON messages(chat_id, date) WHERE deleted_at IS NULL"
+        )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
@@ -365,6 +392,109 @@ class Database:
             (connection_id,),
         )
         return row["user_chat_id"] if row else None
+
+    # ------------------------------------------------------------------ settings
+    def get_setting(self, key: str) -> str | None:
+        row = self.query_one("SELECT value FROM settings WHERE key=?", (key,))
+        return row["value"] if row else None
+
+    def set_setting(self, key: str, value: str | None) -> None:
+        if value is None:
+            self.execute("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            self.execute(
+                "INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    # ------------------------------------------------------------------ history scan
+    def ensure_scan(self, chat_id: int, max_id: int) -> bool:
+        """Завести задачу загрузки истории, если её ещё нет. True — если создана."""
+        cur = self.execute(
+            """INSERT OR IGNORE INTO history_scans(chat_id, max_id, next_id, started_at)
+               VALUES (?,?,?,?)""",
+            (chat_id, max_id, max_id, int(time.time())),
+        )
+        return cur.rowcount > 0
+
+    def get_scan(self, chat_id: int) -> sqlite3.Row | None:
+        return self.query_one("SELECT * FROM history_scans WHERE chat_id=?", (chat_id,))
+
+    def pending_scans(self) -> list[sqlite3.Row]:
+        return self.query("SELECT * FROM history_scans WHERE status='pending' ORDER BY started_at")
+
+    def update_scan(self, chat_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        sets = ", ".join(f"{k}=?" for k in fields)
+        self.execute(f"UPDATE history_scans SET {sets} WHERE chat_id=?", (*fields.values(), chat_id))
+
+    def existing_ids(self, chat_id: int, low: int, high: int) -> set[int]:
+        rows = self.query(
+            "SELECT message_id FROM messages WHERE chat_id=? AND message_id BETWEEN ? AND ?",
+            (chat_id, low, high),
+        )
+        return {r["message_id"] for r in rows}
+
+    def fix_forward_dates(self, chat_id: int, tolerance: int = 120) -> int:
+        """Сообщения, загруженные пересылкой, получают дату и автора *оригинала*.
+        Если человек в чате переслал чужое сообщение, его дата оказывается раньше,
+        чем у сообщений с меньшими номерами (номера растут со временем). Такие
+        сообщения помечаем пересланными, автора убираем, дату выравниваем."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, date, source FROM messages WHERE chat_id=? ORDER BY message_id",
+                (chat_id,),
+            ).fetchall()
+            running_max = 0
+            fixes = []
+            for r in rows:
+                if r["source"] == "history" and running_max and r["date"] < running_max - tolerance:
+                    fixes.append((running_max, chat_id, r["message_id"]))
+                else:
+                    running_max = max(running_max, r["date"])
+            if fixes:
+                self._conn.executemany(
+                    """UPDATE messages SET date=?, user_id=NULL, is_forward=1, source='history-fwd'
+                       WHERE chat_id=? AND message_id=?""",
+                    fixes,
+                )
+                self._conn.commit()
+            return len(fixes)
+
+    def merge_user(self, old_id: int, new_id: int) -> int:
+        """Перенести сообщения «скрытого» автора (известного только по имени) на реальный ID."""
+        with self._lock:
+            n = self._conn.execute("UPDATE messages SET user_id=? WHERE user_id=?", (new_id, old_id)).rowcount
+            if n:
+                self._conn.execute("UPDATE OR IGNORE reactions SET user_id=? WHERE user_id=?", (new_id, old_id))
+                self._conn.execute("DELETE FROM users WHERE user_id=?", (old_id,))
+            self._conn.commit()
+            return n
+
+    # ------------------------------------------------------------------ deletion check
+    def due_for_check(self, chat_id: int, now: int, max_age: int, limit: int = 1000) -> list[int]:
+        """Сообщения, которые пора проверить на удаление. Чем сообщение старше,
+        тем реже проверка: интервал = возраст/10, от 1 минуты до 6 часов."""
+        rows = self.query(
+            """SELECT message_id FROM messages
+               WHERE chat_id=? AND deleted_at IS NULL AND date>=?
+                 AND (checked_at IS NULL OR checked_at < ? - MAX(60, MIN(21600, (? - date) / 10)))
+               ORDER BY date DESC LIMIT ?""",
+            (chat_id, now - max_age, now, now, limit),
+        )
+        return [r["message_id"] for r in rows]
+
+    def set_checked(self, chat_id: int, message_ids: Iterable[int], when: int) -> None:
+        ids = list(message_ids)
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                self._conn.execute(
+                    f"UPDATE messages SET checked_at=? WHERE chat_id=? AND message_id IN ({','.join('?' * len(chunk))})",
+                    (when, chat_id, *chunk),
+                )
+            self._conn.commit()
 
     # ------------------------------------------------------------------ readers
     def chat_title(self, chat_id: int) -> str:

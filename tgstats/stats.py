@@ -75,8 +75,7 @@ def _name(names: dict, uid: int | None, link: bool = False) -> str:
 
 
 def _no_data(label: str) -> str:
-    return f"Пока нет данных {label}. Я начинаю считать с момента добавления в чат — " \
-           f"старую историю можно загрузить (см. /help)."
+    return f"Пока нет данных {label}. Если история ещё загружается — прогресс в /status."
 
 
 # ======================================================================= overview
@@ -106,7 +105,7 @@ def overview(db: Database, chat_id: int, since: int | None, label: str, tz: Zone
     days = (max(by_day) - min(by_day)).days + 1
 
     top = db.query(
-        f"""SELECT user_id, COUNT(*) n FROM messages WHERE {w}
+        f"""SELECT user_id, COUNT(*) n FROM messages WHERE {w} AND user_id IS NOT NULL
             GROUP BY user_id ORDER BY n DESC LIMIT 5""",
         p,
     )

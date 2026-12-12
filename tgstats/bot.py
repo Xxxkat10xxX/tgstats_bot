@@ -26,6 +26,7 @@ from .convert import (
     edit_ts, file_info, is_service, to_record, user_record, users_from_message,
 )
 from .db import Database
+from .watcher import Watcher, pseudo_user_id
 from .notify import notify_deleted, notify_edited, send_message_copy, deleted_header
 from .textutils import display_name, esc, parse_period, truncate
 
@@ -35,7 +36,8 @@ GROUP_TYPES = {"group", "supergroup"}
 HELP = """<b>📊 Бот статистики чата</b>
 
 Добавьте меня в группу и <b>сделайте администратором</b> — тогда я вижу все сообщения \
-и реакции. Считаю всё с момента добавления; старую историю можно импортировать (см. README).
+и реакции. Старую историю я загружаю сам, а удалённые сообщения сохраняю — для этого \
+нужен служебный канал: создайте приватный канал и добавьте меня туда администратором.
 
 <b>Статистика</b> (период необязателен: <code>24h</code>, <code>7d</code>, <code>4w</code>, \
 <code>3m</code>, <code>1y</code>, <code>today</code>, <code>week</code>, <code>month</code>, <code>all</code>):
@@ -61,6 +63,8 @@ HELP = """<b>📊 Бот статистики чата</b>
 /edits [N] [@ник] — история изменений
 /export — выгрузка сообщений в CSV
 
+/status — загрузка истории и отслеживание удалений
+/rescan — загрузить историю заново (админы)
 /id — показать ID чата и ваш ID"""
 
 COMMANDS = [
@@ -81,6 +85,7 @@ COMMANDS = [
     BotCommand(command="chart", description="График активности"),
     BotCommand(command="deleted", description="Удалённые сообщения (админы)"),
     BotCommand(command="edits", description="История изменений (админы)"),
+    BotCommand(command="status", description="Загрузка истории и удаления"),
     BotCommand(command="help", description="Справка"),
 ]
 
@@ -158,8 +163,9 @@ def on_cooldown(chat_id: int, name: str, seconds: float = 3) -> bool:
 
 
 # ============================================================================ collecting
-def build_collector(cfg: Config, db: Database):
+def build_collector(cfg: Config, db: Database, watcher: Watcher):
     known_chats: set[int] = set()
+    known_users: set[int] = set()
 
     async def download_media(bot: Bot, message: Message) -> None:
         file_id, size, ext = file_info(message)
@@ -182,6 +188,15 @@ def build_collector(cfg: Config, db: Database):
             known_chats.add(chat.id)
         await db.run(db.upsert_users, users_from_message(message))
         date = int(message.date.timestamp())
+        user = message.from_user
+        if user and user.id not in known_users:
+            known_users.add(user.id)
+            # автор мог попасть в базу из старой истории только по имени (скрытая пересылка)
+            await db.run(db.merge_user, pseudo_user_id(user.full_name), user.id)
+        if chat.type == "supergroup" and source == "bot" and cfg.history_scan:
+            if await db.run(db.ensure_scan, chat.id, message.message_id):
+                log.info("Чат %s: запланирована загрузка истории до сообщения %s", chat.id, message.message_id)
+                watcher.wake()
 
         if message.migrate_to_chat_id:
             log.info("Чат %s мигрировал в %s", chat.id, message.migrate_to_chat_id)
@@ -208,9 +223,10 @@ def build_collector(cfg: Config, db: Database):
 
 
 # ============================================================================ router
-def build_router(cfg: Config, db: Database) -> Router:
+def build_router(cfg: Config, db: Database, watcher: Watcher | None = None) -> Router:
     router = Router()
-    store = build_collector(cfg, db)
+    watcher = watcher or Watcher(cfg, db)
+    store = build_collector(cfg, db, watcher)
 
     # ---------------------------------------------------------------- сбор (middleware)
     @router.message.outer_middleware()
@@ -265,6 +281,9 @@ def build_router(cfg: Config, db: Database) -> Router:
     @router.my_chat_member()
     async def on_my_member(event: ChatMemberUpdated, bot: Bot) -> None:
         chat = event.chat
+        if chat.type == "channel":
+            await on_storage_channel(event, bot)
+            return
         if chat.type not in GROUP_TYPES:
             return
         status = event.new_chat_member.status
@@ -281,14 +300,114 @@ def build_router(cfg: Config, db: Database) -> Router:
         await db.run(db.upsert_chat, chat.id, chat.title, chat.type)
         old = event.old_chat_member.status
         if old in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
-            await bot.send_message(
-                chat.id,
-                "👋 Привет! Я буду считать статистику этого чата и сохранять изменённые сообщения.\n"
-                "<b>Сделайте меня администратором</b>, чтобы я видел все сообщения и реакции.\n"
-                "Список команд — /help",
-            )
+            lines = ["👋 Привет! Я считаю статистику этого чата и сохраняю изменённые и удалённые сообщения."]
+            if status != ChatMemberStatus.ADMINISTRATOR:
+                lines.append("<b>Сделайте меня администратором</b>, чтобы я видел все сообщения и реакции.")
+            full = None
+            try:
+                full = await bot.get_chat(chat.id)
+            except TelegramAPIError:
+                pass
+            if full is not None and full.has_protected_content:
+                lines.append("⚠️ В группе запрещено копирование контента — загрузить старую историю "
+                             "и отслеживать удаления я не смогу. Снимите запрет в настройках группы.")
+            elif chat.type != "supergroup":
+                lines.append("ℹ️ Это обычная группа: старую историю загрузить нельзя, считаю с этого момента.")
+            elif not cfg.history_scan:
+                pass
+            elif watcher.storage_id():
+                lines.append("⏳ Начинаю загружать историю чата — по готовности пришлю итоги. Прогресс: /status")
+            else:
+                lines.append("⏳ Чтобы загрузить старую историю и ловить удалённые сообщения, мне нужен "
+                             "служебный канал: создайте приватный канал и добавьте меня туда администратором.")
+            lines.append("Команды — /help")
+            sent = await bot.send_message(chat.id, "\n".join(lines))
+            if chat.type == "supergroup" and cfg.history_scan:
+                await db.run(db.ensure_scan, chat.id, sent.message_id - 1)
+                watcher.wake()
         elif status == ChatMemberStatus.ADMINISTRATOR and old != ChatMemberStatus.ADMINISTRATOR:
             await bot.send_message(chat.id, "✅ Теперь я администратор и вижу всё. Команды — /help")
+
+    async def on_storage_channel(event: ChatMemberUpdated, bot: Bot) -> None:
+        """Бота добавили в канал — делаем его служебным хранилищем."""
+        chat = event.chat
+        status = event.new_chat_member.status
+        current = watcher.storage_id()
+        if status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
+            if current == chat.id and not cfg.storage_chat_id:
+                watcher.set_storage(None)
+                log.warning("Бота удалили из канала-хранилища %s", chat.id)
+            return
+        if status != ChatMemberStatus.ADMINISTRATOR or current == chat.id:
+            return
+        adder = event.from_user.id if event.from_user else 0
+        allowed = adder in cfg.admin_ids if cfg.admin_ids else current is None
+        if cfg.storage_chat_id or not allowed:
+            log.info("Отказ подключить канал %s как хранилище (добавил %s)", chat.id, adder)
+            try:
+                await bot.leave_chat(chat.id)
+            except TelegramAPIError:
+                pass
+            return
+        rights = event.new_chat_member
+        if not (getattr(rights, "can_post_messages", True) and getattr(rights, "can_delete_messages", True)):
+            await bot.send_message(chat.id, "⚠️ Дайте мне права публиковать и удалять сообщения.")
+        watcher.set_storage(chat.id)
+        log.info("Канал %s подключён как хранилище", chat.id)
+        await bot.send_message(
+            chat.id,
+            "✅ Этот канал подключён как служебное хранилище.\n"
+            "Через него я загружаю историю групп и проверяю, какие сообщения удалены "
+            "(временные копии сразу стираются). Сюда же буду присылать удалённые сообщения. "
+            "Не удаляйте меня отсюда.",
+        )
+
+    @router.message(Command("status"))
+    async def cmd_status(message: Message) -> None:
+        if message.chat.type not in GROUP_TYPES:
+            storage = watcher.storage_id()
+            await message.answer(f"Служебный канал: {'<code>' + str(storage) + '</code>' if storage else 'не подключён'}")
+            return
+        chat_id = message.chat.id
+        scan = await db.run(db.get_scan, chat_id)
+        storage = watcher.storage_id()
+        total = await db.run(db.query_one, "SELECT COUNT(*) n, SUM(deleted_at IS NOT NULL) d FROM messages WHERE chat_id=?", (chat_id,))
+        lines = ["⚙️ <b>Состояние</b>", "",
+                 f"💾 В базе сообщений: <b>{total['n']}</b>, из них удалённых: <b>{total['d'] or 0}</b>"]
+        if not storage:
+            lines.append("📦 Служебный канал не подключён — история не загружается, удаления не отслеживаются. "
+                         "Создайте приватный канал и добавьте меня туда администратором.")
+        elif watcher.storage_problem:
+            lines.append(f"📦 ⚠️ Проблема с каналом-хранилищем: {esc(watcher.storage_problem)}")
+        else:
+            lines.append(f"📦 Служебный канал подключён · проверка удалений: "
+                         f"{'включена' if cfg.delete_check else 'выключена'} "
+                         f"(сообщения за {cfg.delete_check_days} дн.)")
+        if scan is None:
+            lines.append("📜 Загрузка истории: не запускалась")
+        elif scan["status"] == "pending":
+            done = scan["max_id"] - scan["next_id"]
+            p = done / scan["max_id"] * 100 if scan["max_id"] else 100
+            lines.append(f"📜 Загрузка истории: <b>{p:.0f}%</b> (найдено {scan['found']}, "
+                         f"скорость ~{watcher.throttle.rate:.1f} сообщ./с)")
+        elif scan["status"] == "done":
+            lines.append(f"📜 История загружена: {scan['found']} сообщений")
+        else:
+            lines.append(f"📜 Загрузка истории остановлена: {esc(scan['error'] or '')}")
+        await message.answer("\n".join(lines))
+
+    @router.message(Command("rescan"))
+    async def cmd_rescan(message: Message) -> None:
+        if message.chat.type != "supergroup":
+            await message.answer("Загрузка истории работает только в супергруппах.")
+            return
+        if not await is_admin(message.bot, cfg, message.chat.id, message.from_user.id):
+            await message.answer("⛔️ Команда только для администраторов чата.")
+            return
+        await db.run(db.execute, "DELETE FROM history_scans WHERE chat_id=?", (message.chat.id,))
+        await db.run(db.ensure_scan, message.chat.id, message.message_id)
+        watcher.wake()
+        await message.answer("🔄 Загружаю историю заново (уже сохранённые сообщения пропускаю). Прогресс: /status")
 
     # ---------------------------------------------------------------- business
     @router.business_connection()
@@ -596,15 +715,21 @@ async def run_bot(cfg: Config) -> None:
     db = Database(cfg.db_path)
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
-    dp.include_router(build_router(cfg, db))
+    watcher = Watcher(cfg, db)
+    dp.include_router(build_router(cfg, db, watcher))
     await bot.set_my_commands(COMMANDS)
     me = await bot.get_me()
     log.info("Бот @%s запущен, база: %s", me.username, cfg.db_path)
     if not me.can_read_all_group_messages:
         log.warning("Privacy mode включён: без прав администратора бот видит только команды. "
                     "Выключите в @BotFather (/setprivacy -> Disable) или дайте боту админку.")
+    if not watcher.storage_id():
+        log.warning("Служебный канал не подключён: история не загружается, удаления не отслеживаются. "
+                    "Добавьте бота администратором в приватный канал.")
+    background = asyncio.create_task(watcher.run(bot))
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        background.cancel()
         db.close()
         await bot.session.close()
